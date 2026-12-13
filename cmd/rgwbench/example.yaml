@@ -1,0 +1,53 @@
+# Kich ban mau: tai camera 90% ghi / 10% doc, object 100 KB, so RGW goc voi mot gateway S3 khac.
+# Muc tai mac dinh nhe de khong lam treo cum HDD; tang dan concurrency/rate khi da quan sat cum.
+name: camera-90-10
+
+targets:
+  - name: rgw
+    endpoint: http://rgw.example.com:8000
+    bucket: rgwbench-test            # bucket THU, dung rieng cho benchmark
+    region: default
+    access_key_env: RGW_ACCESS_KEY   # export RGW_ACCESS_KEY=... RGW_SECRET_KEY=...
+    secret_key_env: RGW_SECRET_KEY
+    checksum: when_required          # when_supported: SDK gui aws-chunked + CRC (can HTTPS)
+    create_bucket: true
+    cleanup: true                    # xoa object da ghi khi xong
+  # - name: packgw
+  #   endpoint: http://haproxy.example.com:18080
+  #   bucket: packgw-test
+  #   access_key_env: RGW_ACCESS_KEY
+  #   secret_key_env: RGW_SECRET_KEY
+  #   cleanup: false                 # packgw khong cho DELETE tung object
+
+workload:
+  key_pattern: "cam-{camera}/{ts}/{rand}.ts"   # {camera} {ts} {rand} {seq}
+  cameras: 1000
+  size:
+    fixed: 102400                   # hoac: min/max, hoac dist: [{size: 51200, weight: 3}, {size: 204800, weight: 1}]
+  verify: true                      # GET so sanh tung byte voi noi dung da ghi
+
+preload:                            # object co san cho GET va phase cold
+  objects: 5000
+  concurrency: 16
+
+phases:
+  - name: put-only
+    duration: 60s
+    concurrency: 32
+    mix: {put: 100}
+  - name: mixed-90-10
+    warmup: 10s
+    duration: 120s
+    concurrency: 32
+    mix: {put: 90, get: 10}
+  - name: cold-get                   # moi object preload doc dung mot lan (khong trung cache)
+    mode: cold
+    concurrency: 16
+
+safety:
+  max_error_rate: 0.05               # dung phase khi > 5% request loi (sau min_ops)
+  min_ops: 200
+  max_concurrency: 256
+  max_phase_seconds: 1800
+  report_interval: 10s
+  request_timeout: 2m
