@@ -80,12 +80,12 @@ packgw có p99 PUT thấp hơn khoảng 20–27%; GET nguội packgw chậm hơn
 ## Docker Hub
 
 Workflow `.github/workflows/docker.yml`:
-- Chạy `go vet` và `go test`, rồi build mỗi kiến trúc trên runner cùng kiến trúc (`ubuntu-24.04` cho amd64,
-  `ubuntu-24.04-arm` cho arm64) và đẩy tag có tiền tố `amd64-` / `arm64-`.
-- Job cuối gộp hai tag thành manifest list cho các tag không tiền tố (`latest`, `main`, `sha-…`, phiên bản `v*`) và chạy thử image amd64.
+- Một job duy nhất trên runner amd64 `ubuntu-24.04`: chạy `go vet`, `go test`, rồi build image cho cả
+  `linux/amd64` và `linux/arm64`. Bản arm64 được biên dịch chéo bằng Go (`FROM --platform=$BUILDPLATFORM`), không cần QEMU
+  hay runner arm64, nên chạy được cả trên repo private.
+- Các tag (`latest`, `main`, `sha-…`, phiên bản `v*`) là manifest list có cả hai kiến trúc; job kiểm tra manifest và chạy thử image amd64.
 - Pull request chỉ build, không đẩy.
 - Cần environment `prod` trong repo với secret `DOCKER_HUB_USERNAME` và `DOCKER_HUB_PAT`.
-- Runner `ubuntu-24.04-arm` chỉ miễn phí cho repo public. Repo private cần runner trả phí hoặc build arm64 qua QEMU.
 
 ## Phát triển
 

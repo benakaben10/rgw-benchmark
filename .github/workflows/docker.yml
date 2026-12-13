@@ -3,15 +3,11 @@ name: docker
 # Publishes rgwbench to Docker Hub, 64-bit only: linux/amd64 for Ubuntu servers and
 # linux/arm64 for Apple Silicon. The Dockerfile rejects any other TARGETARCH.
 #
-# Each architecture is built on a runner of its own architecture and pushes tags
-# carrying its own prefix:
-#
-#     benakaben24/rgw-benchmark:amd64-latest
-#     benakaben24/rgw-benchmark:arm64-latest
-#
-# A final job points the unprefixed tags (latest, main, sha-…, versions) at a
-# manifest list made of those two, so `docker pull` without a prefix resolves to
-# the right architecture on its own.
+# Everything runs on one amd64 runner (ubuntu-24.04). rgwbench is pure Go, so the
+# build stage runs natively on amd64 and cross-compiles the arm64 binary
+# (FROM --platform=$BUILDPLATFORM); the final stage only copies a file, so no QEMU
+# is needed. The pushed tags (latest, main, sha-…, versions) are a manifest list
+# with both architectures, so `docker pull` resolves the right one on its own.
 
 on:
   push:
@@ -28,59 +24,38 @@ env:
   IMAGE_NAME: benakaben24/rgw-benchmark
 
 jobs:
-  test:
-    name: go test
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-      - run: go vet ./...
-      - run: go test -count=1 ./...
-
   build:
-    name: build ${{ matrix.slug }}
-    needs: test
-    runs-on: ${{ matrix.runner }}
+    name: test, build and push
+    runs-on: ubuntu-24.04
     # Where DOCKER_HUB_USERNAME and DOCKER_HUB_PAT live. Skipped for pull requests,
     # which push nothing.
     environment: ${{ github.event_name == 'pull_request' && '' || 'prod' }}
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - slug: amd64
-            platform: linux/amd64
-            runner: ubuntu-24.04
-          # Free on public repositories only. On a private repo either enable
-          # the paid larger runners or build this one through QEMU instead.
-          - slug: arm64
-            platform: linux/arm64
-            runner: ubuntu-24.04-arm
 
     steps:
       - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Go vet and test
+        run: |
+          go vet ./...
+          go test -count=1 ./...
 
       - name: Image metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          # onlatest applies the prefix to "latest" as well, so this job can
-          # never publish an unprefixed tag that the other job would overwrite.
-          flavor: |
-            latest=auto
-            prefix=${{ matrix.slug }}-,onlatest=true
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,format=short
+            type=raw,value=latest,enable={{is_default_branch}}
 
       - uses: docker/setup-buildx-action@v3
 
@@ -96,72 +71,36 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          platforms: ${{ matrix.platform }}
+          platforms: linux/amd64,linux/arm64
           # A pull request only has to prove the Dockerfile still builds.
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ matrix.slug }}
-          cache-to: type=gha,scope=${{ matrix.slug }},mode=min
+          cache-from: type=gha
+          cache-to: type=gha,mode=min
 
-  manifest:
-    name: publish manifest
-    needs: build
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-24.04
-    environment: prod
-    permissions:
-      contents: read
-
-    steps:
-      - uses: docker/setup-buildx-action@v3
-
-      - name: Image metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=ref,event=branch
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha,format=short
-            type=raw,value=latest,enable={{is_default_branch}}
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v4
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ secrets.DOCKER_HUB_USERNAME }}
-          password: ${{ secrets.DOCKER_HUB_PAT }}
-
-      - name: Combine the two architecture tags
+      - name: Inspect manifest
+        if: github.event_name != 'pull_request'
         env:
           IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -eux
-          docker buildx imagetools create \
-            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
-            "${IMAGE}:amd64-${VERSION}" \
-            "${IMAGE}:arm64-${VERSION}"
-
-      - name: Inspect manifest
-        env:
-          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          VERSION: ${{ steps.meta.outputs.version }}
-        run: docker buildx imagetools inspect "${IMAGE}:${VERSION}"
+          docker buildx imagetools inspect "${IMAGE}:${VERSION}"
+          docker buildx imagetools inspect --raw "${IMAGE}:${VERSION}" \
+            | jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | contains(["amd64", "arm64"])'
 
       - name: Smoke test amd64
         # Native to this runner: the binary has to start, print the example
         # scenario, and reject a scenario whose credentials are missing.
+        if: github.event_name != 'pull_request'
         env:
           IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -eux
-          docker run --rm "${IMAGE}:amd64-${VERSION}" example | grep -q '^name: camera-90-10'
-          docker run --rm "${IMAGE}:amd64-${VERSION}" example > scenario.yaml
-          if docker run --rm -v "$PWD/scenario.yaml:/work/scenario.yaml:ro" "${IMAGE}:amd64-${VERSION}" run -f scenario.yaml; then
+          docker run --rm --platform linux/amd64 "${IMAGE}:${VERSION}" example | grep -q '^name: camera-90-10'
+          docker run --rm --platform linux/amd64 "${IMAGE}:${VERSION}" example > scenario.yaml
+          if docker run --rm --platform linux/amd64 -v "$PWD/scenario.yaml:/work/scenario.yaml:ro" "${IMAGE}:${VERSION}" run -f scenario.yaml; then
             echo "run must fail without credentials" >&2; exit 1
           fi

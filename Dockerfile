@@ -1,5 +1,6 @@
 # rgwbench: mot binary Go tinh (CGO tat), image chi 64-bit: linux/amd64 va linux/arm64.
-FROM golang:1.27 AS build
+# Buoc build chay tren kien truc cua may build va bien dich cheo sang TARGETARCH: khong can QEMU.
+FROM --platform=$BUILDPLATFORM golang:1.27 AS build
 ARG TARGETARCH
 RUN case "$TARGETARCH" in amd64|arm64) ;; *) echo "kien truc khong ho tro: $TARGETARCH" >&2; exit 1 ;; esac
 WORKDIR /src
